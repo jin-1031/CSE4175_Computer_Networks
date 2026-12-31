@@ -8,6 +8,17 @@
 
 프레임 길이별로 전송 성공과 실패 횟수를 기록하고 최대우도법으로 채널의 비트 오류율을 추정하였다. 이를 바탕으로 재전송 비용과 응답 대기 비용을 고려해 다음 프레임의 페이로드 크기를 결정하였다.
 
+## 빌드 및 실행
+
+[sender.cc](sender.cc)를 수업용 MP1 디렉터리에 복사한다. `netsim`, `netsim.h`, `netsim_lib.cc`와 입력 파일이 필요하다. 다음은 첫 번째 공개 시나리오의 실행 예시이다.
+
+```bash
+g++ -O2 -o sender sender.cc netsim_lib.cc
+./netsim ./sender --input sherlock_holmes.txt --output out.rx \
+    --ber 1e-6 --seed 1001 --max_bytes 386832300
+cmp sherlock_holmes.txt out.rx
+```
+
 ## 검증 방법
 
 Linux에서 g++ 14.2.0과 최적화 옵션 `-O2`를 사용하였다. 공개 시나리오별로 지정된 입력 파일과 난수 시드를 적용하고, 전송을 마친 뒤 `cmp`로 원본과 수신 파일을 비교하였다. 총비용은 재전송을 포함한 전송 바이트 수에 프레임 전송 횟수의 250배를 더한 값이다.
