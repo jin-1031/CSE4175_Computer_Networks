@@ -23,7 +23,16 @@ struct RouterState {
     std::vector<uint8_t> have;              // 각 노드의 LSA 수신 여부
     std::vector<std::vector<int>> adj;      // LSDB 전체 지도: adj[origin][neighbor] = cost
 
-    // 성능 최적화용 캐시 및 상태
+    // 양쪽의 광고를 반영한 대칭 비용과 실제 탐색 대상
+    std::vector<std::vector<int>> metric;
+    std::vector<std::vector<int>> neighbors;
+
+    // 비용 상승 시 이전 경로와 새 경로 사이의 일시적인 역방향 전환을 제한한다.
+    int64_t changed_at = 0;
+    bool rising = false;
+    std::vector<long long> distance;
+    std::vector<int> old_hop;
+    std::vector<int64_t> delay;
     bool dirty;                             // 토폴로지 변경 여부
     std::vector<int> next_hop;              // 계산된 다음 홉 저장 (캐시)
 };
@@ -89,16 +98,22 @@ static void publish_self(RouterState* s, int skip_neighbor) {
     }
 }
 
-// 두 노드(u, v) 사이의 간선 비용을 산출하는 함수 (단방향/양방향 정보 교차 검증)
-static int edge_cost(const RouterState* s, int u, int v) {
-    if (u == s->my_id) return s->links[v];
-    if (v == s->my_id) return s->links[u];
-    const int a = s->adj[u][v], b = s->adj[v][u];
-    // 단절 보고를 우선하며, 비용 변경 전후가 섞이면 더 비싼 값을 쓴다.
-    return up(a) && up(b) ? std::max(a, b) : NO_LINK;
+// 직접 연결은 로컬 이벤트가 우선한다. 단절은 한쪽에서만 알려도 즉시 반영한다.
+static void set_edge(RouterState* s, int u, int v, int cost) {
+    int old = s->metric[u][v];
+    if (up(old) != up(cost)) {
+        auto update = [&](int from, int to) {
+            auto& peers = s->neighbors[from];
+            if (up(cost)) peers.push_back(to);
+            else peers.erase(std::remove(peers.begin(), peers.end(), to), peers.end());
+        };
+        update(u, v);
+        update(v, u);
+    }
+    s->metric[u][v] = s->metric[v][u] = cost;
 }
 
-static std::vector<int> dijkstra(const RouterState* s) {
+static void refresh_routes(RouterState* s) {
     int n = s->num_nodes;
     std::vector<long long> dist(n, LLONG_MAX); // 최소 비용 거리 배열
     std::vector<int> first(n, -1); // 목적지까지 가기 위해 거쳐야 할 첫 번째 이웃 노드
@@ -118,10 +133,8 @@ static std::vector<int> dijkstra(const RouterState* s) {
         int u = cur.second;
         if (d != dist[u]) continue; // 이미 더 짧은 경로로 방문한 적이 있다면 스킵
 
-        for (int v = 0; v < n; ++v) {
-            if (u == v) continue;
-            int c = edge_cost(s, u, v);
-            if (!up(c)) continue; // 끊어진 링크면 스킵
+        for (int v : s->neighbors[u]) {
+            int c = s->metric[u][v];
 
             // 첫 번째 홉 계산: 현재 내 노드에서 직접 뻗어나가는 경우 v가 첫 홉, 그 외는 출발지(u)의 첫 홉을 상속
             int cand = (u == s->my_id) ? v : first[u];
@@ -136,7 +149,25 @@ static std::vector<int> dijkstra(const RouterState* s) {
             }
         }
     }
-    return first; // 계산된 모든 목적지별 다음 홉 배열 반환
+    for (int d = 0; d < n; ++d) {
+        int old = s->next_hop[d];
+        s->delay[d] = 0;
+        if (s->rising && old >= 0 && first[d] >= 0 && old != first[d] &&
+            up(s->links[old]) && dist[d] > s->distance[d]) {
+            s->old_hop[d] = old;
+            const long long slack = dist[d] - s->distance[d];
+            // 새 방향에서 이전 경로를 따라 되돌아올 수 있는 구간의 왕복 시간을
+            // 추정한다. 비용 증가분을 넘겨 이전 홉을 유지하지 않는다.
+            for (int x = 0; x < n; ++x) {
+                if (first[x] == first[d] && dist[x] <= slack / 2)
+                    s->delay[d] = std::max<int64_t>(s->delay[d], 2 * dist[x]);
+            }
+        }
+    }
+    s->distance.swap(dist);
+    s->next_hop.swap(first);
+    s->dirty = false;
+    s->rising = false;
 }
 
 extern "C" {
@@ -152,14 +183,20 @@ RouterState* router_init(int my_id, int num_nodes, const int* neighbor_ids, cons
     s->links.assign(num_nodes, NO_LINK);
     s->seq.assign(num_nodes, 0);
     s->have.assign(num_nodes, 0);
+    s->neighbors.resize(num_nodes);
+    s->metric.assign(num_nodes, std::vector<int>(num_nodes, NO_LINK));
     s->adj.assign(num_nodes, std::vector<int>(num_nodes, NO_LINK));
     s->dirty = true; // 최초 상태이므로 라우팅 테이블 계산 플래그 ON
     s->next_hop.assign(num_nodes, -1);
+    s->distance.assign(num_nodes, LLONG_MAX);
+    s->old_hop.assign(num_nodes, -1);
+    s->delay.assign(num_nodes, 0);
 
     // 초기 주어진 이웃 노드들과의 링크 비용 등록
     for (int i = 0; i < num_neighbors; ++i) {
         if (neighbor_ids[i] >= 0 && neighbor_ids[i] < num_nodes) {
             s->links[neighbor_ids[i]] = link_costs[i];
+            set_edge(s, my_id, neighbor_ids[i], link_costs[i]);
         }
     }
 
@@ -174,11 +211,17 @@ void on_link_change(RouterState* s, int neighbor, int new_cost) {
         (new_cost != NO_LINK && (new_cost < 1 || new_cost > 100)) ||
         s->links[neighbor] == new_cost) return;
 
+    const bool rising = up(s->links[neighbor]) && new_cost > s->links[neighbor];
+    // 변경 직전까지 패킷이 없던 라우터도 전환 기준이 필요하다.
+    if (rising && s->dirty) refresh_routes(s);
+    s->changed_at = get_now();
+    s->rising = rising;
     s->initial_exit = -1;
     bool was_up = up(s->links[neighbor]); // 기존에 연결되어 있었는지 여부
     bool is_up = new_cost != NO_LINK; // 새 상태가 연결 상태인지 여부
 
     // 두 망이 합쳐질 때 이전 경로 캐시가 남아 있어도 상태를 교환한다.
+    set_edge(s, s->my_id, neighbor, new_cost);
     const bool need_sync = is_up && !was_up;
     s->links[neighbor] = is_up ? new_cost : NO_LINK; // 내 로컬 링크 정보 업데이트
     s->dirty = true;
@@ -206,24 +249,39 @@ void on_control(RouterState* s, int from, const uint8_t* payload, int len) {
     const int start = read_version(payload, len, rseq);
     if (start < 0 || (len - start) % 2 || rseq <= s->seq[origin]) return;
 
-    // LSA 패킷 내부 데이터 안전성 검증
-    std::vector<uint8_t> seen(s->num_nodes, 0);
+    std::vector<int> row(s->num_nodes, NO_LINK);
     for (int i = start; i < len; i += 2) {
-        int v = payload[i];
-        int c = payload[i + 1];
-        // 유효하지 않은 노드 ID, 자기 자신 참조, 비정상 비용, 중복 데이터가 하나라도 있으면 즉시 폐기
-        if (v < 0 || v >= s->num_nodes || v == origin || c < 1 || c > 100 || seen[v]) return;
-        seen[v] = 1;
+        const int v = payload[i], cost = payload[i + 1];
+        if (v >= s->num_nodes || v == origin || !up(cost) || cost > 100 || up(row[v])) return;
+        row[v] = cost;
     }
-
-    // 안전성 검증이 끝난 데이터를 내 LSDB에 반영
-    s->seq[origin] = rseq; // 최신 시퀀스 업데이트
-    s->have[origin] = 1; // 수신 완료 마킹
-    s->adj[origin].assign(s->num_nodes, NO_LINK); // 기존 해당 노드의 링크 정보 덮어쓰기를 위해 초기화
-    for (int i = start; i < len; i += 2) {
-        s->adj[origin][payload[i]] = payload[i + 1]; // 새로운 링크 정보 등록
+    bool changed = false, increase = true;
+    for (int v = 0; v < s->num_nodes; ++v) {
+        if (row[v] == s->adj[origin][v]) continue;
+        const int previous = s->adj[origin][v];
+        s->adj[origin][v] = row[v];
+        if (v == s->my_id) continue;
+        const int old = s->metric[origin][v];
+        const int reverse = s->adj[v][origin];
+        int cost = NO_LINK;
+        if (up(row[v]) && up(reverse)) {
+            // 직전에 양쪽 비용이 일치했다면 먼저 도착한 변경을 사용한다.
+            // 여러 변경이 겹쳐 순서를 알 수 없을 때는 큰 비용을 유지한다.
+            cost = previous == reverse ? row[v] : std::max(row[v], reverse);
+        }
+        if (cost == old) continue;
+        if (!changed && s->dirty && up(old) && cost > old) refresh_routes(s);
+        set_edge(s, origin, v, cost);
+        changed = true;
+        increase &= up(old) && cost > old;
     }
-    s->dirty = true; // 지도가 바뀌었으므로 다익스트라 재계산 예약
+    s->seq[origin] = rseq;
+    s->have[origin] = 1;
+    if (changed) {
+        s->changed_at = get_now();
+        s->rising = !s->dirty && increase;
+        s->dirty = true;
+    }
 
     // 수신한 새 정보를 나를 제외한 다른 이웃들에게 릴레이(재플러딩)
     for (int v = 0; v < s->num_nodes; ++v) {
@@ -238,11 +296,9 @@ void on_control(RouterState* s, int from, const uint8_t* payload, int len) {
 int on_packet(RouterState* s, int dst) {
     if (!s || dst < 0 || dst >= s->num_nodes || dst == s->my_id) return -1; // 목적지가 비정상이면 패킷 명시적 폐기(Drop)
 
-    // 상태가 변경된 경우에만 다음 홉을 다시 계산한다.
-    if (s->dirty) {
-        s->next_hop = dijkstra(s);
-        s->dirty = false;
-    }
+    if (s->dirty) refresh_routes(s);
+    if (s->delay[dst] && get_now() - s->changed_at <= s->delay[dst] &&
+        up(s->links[s->old_hop[dst]])) return s->old_hop[dst];
 
     int h = s->next_hop[dst];
     // 계산된 목적지 첫 홉이 유효하고 현재 실제로 살아있는 이웃이라면 정상 포워딩

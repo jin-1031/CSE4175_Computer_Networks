@@ -49,6 +49,17 @@ def stress_cases():
 
 
 def cases(args):
+    if args.convergence:
+        # One independent probe per offset so packets cannot influence later probes.
+        for delay in range(13):
+            for change, start, end in [("decrease", 30, 5), ("increase", 5, 30),
+                                       ("restore", None, 5), ("disconnect", 5, -1)]:
+                lines = ["NODES 3", "EDGE 0 1 1", "EDGE 0 2 12"]
+                if start is not None:
+                    lines.append(f"EDGE 1 2 {start}")
+                lines += [f"T 100 LINK 1 2 {end}", f"T {100 + delay} PKT 0 2"]
+                yield (3, "triangle", "probe", change, 0, delay), "\n".join(lines) + "\n", "1"
+        return
     if args.stress:
         for name, data in stress_cases():
             yield (3, "path", "single", name, 0), data, "1"
@@ -60,21 +71,45 @@ def cases(args):
 
 def observer(source):
     """Instrument a temporary copy only. Never expose hop history to the router."""
+    # Check reachability in the live graph with the packet's prior nodes removed.
+    # This diagnostic is outside the router and never changes its choices.
+    check = r"""
+    if (visited.test(next_hop)) {
+        std::bitset<100> seen = visited;
+        std::vector<int> todo{at};
+        seen.set(at);
+        while (!todo.empty()) {
+            int u = todo.back();
+            todo.pop_back();
+            for (int v = 0; v < g_num_nodes; ++v) {
+                if (!seen.test(v) && g_adj[u][v] > 0) {
+                    todo.push_back(v);
+                    seen.set(v);
+                }
+            }
+        }
+        if (seen.test(dst)) fprintf(stderr, "ALTERNATIVE\n");
+    }
+    if (std::find(edges.begin(), edges.end(), at * 100 + next_hop) != edges.end())
+        fprintf(stderr, "REPEATED_EDGE\n");
+    edges.push_back(at * 100 + next_hop);
+    """
     edits = [
-        ("struct Event {", "struct Event { std::bitset<100> visited;"),
+        ("int link_cost = g_adj[at][next_hop];", check + "int link_cost = g_adj[at][next_hop];"),
+        ("struct Event {", "struct Event { std::bitset<100> visited; std::vector<int> hops;"),
         ("int64_t accumulated_cost) {",
-         "int64_t accumulated_cost, std::bitset<100> visited = {}) {"),
+         "int64_t accumulated_cost, std::bitset<100> visited = {}, std::vector<int> edges = {}) {"),
         ("nxt->ttl_remaining = ttl_after_call;",
-         "nxt->ttl_remaining = ttl_after_call; nxt->visited = visited; nxt->visited.set(at);"),
+         "nxt->ttl_remaining = ttl_after_call; nxt->visited = visited; nxt->visited.set(at); nxt->hops.swap(edges);"),
         ("forward_packet(at, dst, ttl_after, e->path_cost_so_far);",
          'if (e->visited.test(at)) fprintf(stderr, "REVISIT\\n");'
-         " forward_packet(at, dst, ttl_after, e->path_cost_so_far, e->visited);"),
+         " forward_packet(at, dst, ttl_after, e->path_cost_so_far, e->visited, e->hops);"),
     ]
     for before, after in edits:
         if source.count(before) != 1:
             raise ValueError("unsupported simulator version, use --plain")
         source = source.replace(before, after)
-    return "#include <bitset>\n" + source
+    return "#include <algorithm>\n#include <bitset>\n" + source
 
 
 def measure(exe, case, timeout, plain):
@@ -89,6 +124,8 @@ def measure(exe, case, timeout, plain):
               "path_cost_total", "control_bytes_total", "cost")
     result = {key: stat.get(key) for key in fields}
     result.update(ttl=log.count("TTL exhausted"),
+                  repeated_edges=None if plain else log.count("REPEATED_EDGE"),
+                  alternatives=None if plain else log.count("ALTERNATIVE"),
                   revisits=None if plain else log.count("REVISIT"))
     if not result["status"] or (p.returncode and result["status"] == "SUCCESS"):
         result["status"] = "error"
@@ -103,15 +140,17 @@ def main():
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--nodes", type=int, nargs="+", default=[6, 20, 50, 100])
     parser.add_argument("--seeds", type=int, nargs="+", default=[13, 71, 997])
-    parser.add_argument("--stress", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stress", action="store_true")
+    mode.add_argument("--convergence", action="store_true")
     parser.add_argument("--plain", action="store_true")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--reject-revisits", action="store_true")
     args = parser.parse_args()
     if args.plain and args.reject_revisits:
         parser.error("--reject-revisits needs observation")
-    fields = ("nodes topology traffic change seed version status packets_total "
-              "packets_delivered packets_dropped ttl revisits path_cost_total control_bytes_total cost")
+    fields = ("nodes topology traffic change seed offset version status packets_total "
+              "packets_delivered packets_dropped ttl revisits repeated_edges alternatives path_cost_total control_bytes_total cost")
     writer = csv.DictWriter(sys.stdout, fields.split())
     writer.writeheader()
     failures = 0
