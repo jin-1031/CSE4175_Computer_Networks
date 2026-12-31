@@ -1,6 +1,6 @@
 #include "netsim.h"
 #include <algorithm> // min, max, uniqe
-#include <cmath> // log, exp 
+#include <cmath> // log, exp
 #include <cstdint>
 #include <cstring> // memcpy
 #include <fstream>
@@ -30,7 +30,7 @@ uint32_t g_crc_table[256];
 void init_crc32_table() { // 테이블 미리 채워두기
     for (int i = 0; i < 256; ++i) {
         uint32_t crc = static_cast<uint32_t>(i) << 24; // MSB 위치로 이동
-        for (int j = 0; j < 8; ++j) { 
+        for (int j = 0; j < 8; ++j) {
             // 최상위 비트가 1이면 왼쪽 시프트 후 다항식과 XOR, 0이면 시프트만
             crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04C11DB7u) : (crc << 1);
         }
@@ -52,15 +52,15 @@ uint32_t crc32_fast(const uint8_t *data, int len) {
 void record_attempt(int protected_bits, bool acked) {
     // 누적 데이터로 인한 알고리즘 둔감화 방지
     // 최근 트렌드 반영을 위한 통계 감쇠
-    if (g_total_bits > 32000000LL) { 
-        g_total_bits /= 2;
-        g_total_naks /= 2;
+    if (g_total_bits > 32000000LL) {
+        g_total_bits = g_total_naks = 0;
         for (auto &bin : g_stats) {
             bin.ack /= 2;
             bin.nak /= 2;
+            g_total_bits += (bin.ack + bin.nak) * bin.bits;
+            g_total_naks += bin.nak;
         }
     }
-
     g_total_bits += protected_bits;
     if (!acked) ++g_total_naks; // 실패(nak)인 경우 증가
 
@@ -75,11 +75,11 @@ void record_attempt(int protected_bits, bool acked) {
     StatBin bin; // 기존에 없던 크기라면 새 객체 생성
     bin.bits = protected_bits; // 현재 크기 할당
     bin.ack = acked ? 1 : 0; // 첫 시도에 맞춰 ack를 1 또는 0 초기화
-    bin.nak = acked ? 0 : 1; 
+    bin.nak = acked ? 0 : 1;
     g_stats.push_back(bin); // 새로 만든 그룹 추가
 }
 
-// 동적 윈도우 크기 조절시 페이로드 크기 후보를 생성하는 함수
+// 적응형 전송에 사용할 페이로드 크기 후보를 생성하는 함수
 const std::vector<int> &payload_candidates() {
     static std::vector<int> candidates;
 
@@ -94,7 +94,7 @@ const std::vector<int> &payload_candidates() {
 
     // 48바이트~256바이트 8바이트 간격으로 조밀하게 추가
     for (int p = 48; p <= 256; p += 8) candidates.push_back(p);
-    
+
     // 288바이트~1024바이트 32바이트 간격으로 추가
     for (int p = 288; p <= 1024; p += 32) candidates.push_back(p);
 
@@ -122,7 +122,7 @@ int largest_candidate_at_most(int limit) {
     const auto &candidates = payload_candidates();
     int best = candidates.front(); // 최소 크기 선택
     for (int p : candidates) {
-        if (p > limit) break; // 제한 크기보다 커지만 반복 중단
+        if (p > limit) break; // 제한 크기보다 커지면 반복 중단
         best = p; // 제한 이하 중 가장 큰 값을 정답 후보로 업데이트
     }
     return best; // 조건에 부합한 가장 큰 후보 반환
@@ -164,43 +164,30 @@ double mle_ber_from_observations() {
     double lo = 1e-12; // 이분 탐색 범위 하한선
     double hi = kMaxBerEstimate; // 탐색 범위 상한선(정의된 최대 에러율)
 
-    // 상한선에서도 미분값이 양수라면 최고 에려율 반환
+    // 상한선에서도 미분값이 양수라면 최고 오류율 반환
     if (derivative(hi) > 0.0) return hi;
 
-    // 이분 탐색을 50회 동안 반복 수행(정밀함을 위해)
-    for (int i = 0; i < 50; ++i) {
+    // 이분 탐색으로 로그 우도의 극댓값을 찾는다.
+    for (int i = 0; i < 38; ++i) {
         const double mid = (lo + hi) * 0.5; // 중간값 계산
         if (derivative(mid) > 0.0) lo = mid; // 미분값이 0보다 크면 하한선을 mid로 이동
-        else hi = mid; // 미분값이 0보다 작거나 같으면 상한선을 mid로 이동ㅇ
+        else hi = mid; // 미분값이 0보다 작거나 같으면 상한선을 mid로 이동
     }
     return (lo + hi) * 0.5; // ber 추정치 반환
 }
 
-// 주어진 ber에서 가성비가 극대화되는 페이로드 크기 찾는 함수
+// 예상 비용/바이트의 로그는 log(1 + H/P) + lambda*(P+4)이다.
+// 최솟값 양쪽의 후보만 비교한다. H는 헤더, CRC, 왕복 비용의 합이다.
 int best_payload_for_ber(double ber) {
-    ber = std::max(1e-12, std::min(kMaxBerEstimate, ber));
-    const double log_ok = std::log1p(-ber); // 1비트가 에러 없이 전송될 확률
-
-    int best_payload = 96;
-    double best_score = 1e300;
-
-    // 사용 가능한 모든 페이로드 후보들 검증
-    for (int payload : payload_candidates()) {
-        const double p = static_cast<double>(payload);
-        // 에러 검출 대상이 되는 총 비트 수
-        const double protected_bits = 8.0 * (p + kCrcBytes);
-
-        const double score =
-            std::log(p + kHeaderBytes + kCrcBytes + kRoundTripCost)
-            - std::log(p)
-            - protected_bits * log_ok;
-
-        if (score < best_score) { // 더 효율적이라면
-            best_score = score; // 갱신
-            best_payload = payload;
-        }
-    }
-    return best_payload; // 전송 효율이 가장 높은 페이로드 후보 크기 반환
+    const double h = kHeaderBytes + kCrcBytes + kRoundTripCost;
+    const double lambda = -8 * std::log1p(-std::max(1e-12, std::min(kMaxBerEstimate, ber)));
+    const double optimum = std::sqrt(h * h / 4 + h / lambda) - h / 2;
+    const auto& sizes = payload_candidates();
+    const auto upper = std::lower_bound(sizes.begin(), sizes.end(), optimum);
+    if (upper == sizes.begin()) return sizes.front();
+    if (upper == sizes.end()) return sizes.back();
+    auto score = [=](double p) { return std::log1p(h / p) + lambda * p; };
+    return score(upper[-1]) <= score(*upper) ? upper[-1] : *upper;
 }
 
 // 다음에 보낼 페이로드 크기를 결정하는 함수
@@ -210,34 +197,16 @@ int choose_next_payload(int current_payload) {
 
     // 보수적 하한선 조정
     // 데이터 전송 초기 페이로드가 폭발적으로 커지는 현상 방지
-    const double conservative_floor = 0.5 / static_cast<double>(std::max<long long>(1, g_total_bits));
-    ber = std::max(ber, conservative_floor); 
+    const double conservative_floor = 0.25 / static_cast<double>(std::max<long long>(1, g_total_bits));
+    ber = std::max(ber, conservative_floor);
 
     int target = best_payload_for_ber(ber); // 이론상 최적 페이로드 크기 도출
 
-    if (target > current_payload) { // 목표 크기가 더 커서 윈도우 확장 필요시
-        // 급격한 확장을 막기 위해 증가를 제한
-        const int growth_cap = std::min(
-            kMaxPayload,
-            std::max(current_payload + 1, current_payload * 2)
-        );
-        // 제한된 상한선 이하에 있는 공식 페이로드 후보 중 가장 큰 후보 선택
-        target = largest_candidate_at_most(growth_cap);
-    }
-
-    else if (target < current_payload) {
-        // 급격한 패킷 크기 감소 방지
-        // 무작정 패킷을 최소 단위로 쪼개서 스코어가 망가지는 현상을 원천 차단
-        int shrink_cap = std::max(16, current_payload / 2); 
-        target = std::max(target, shrink_cap);
-        target = largest_candidate_at_most(target); 
-    }
-
-    // 최종 페이로드 크기가 1바이트-65535 바이트 범위를 절대 벗어나지 않도록
-    return std::max(1, std::min(kMaxPayload, target));
+    // 증가율 제한은 목표를 초과하지 않으며 작은 프레임도 허용한다.
+    const int cap = std::min(kMaxPayload, current_payload * 2);
+    return largest_candidate_at_most(std::min(cap, std::max(target, current_payload / 2)));
 }
 
-// 원본 데이터에 헤더와 CRC를 붙여 프레임을 조립하는 함수
 int make_frame(const uint8_t *payload, int payload_size, std::vector<uint8_t> *frame) {
     // Big-Endian (Network Byte Order) 2바이트 size 저장
     // 페이로드 크기의 상위 8비트를 프레임의 첫 바이트에 저장
@@ -249,7 +218,7 @@ int make_frame(const uint8_t *payload, int payload_size, std::vector<uint8_t> *f
     std::memcpy(frame->data() + kHeaderBytes, payload, static_cast<size_t>(payload_size));
 
     const int crc_offset = kHeaderBytes + payload_size;
-    // 헤더부터 페이로드 전체에 대해 CRC-32 체크섬 생성 
+    // 헤더부터 페이로드 전체에 대해 CRC-32 체크섬 생성
     const uint32_t crc = crc32_fast(frame->data(), crc_offset);
 
     // 4바이트 CRC 저장
@@ -286,6 +255,7 @@ int main(int argc, char **argv) {
         // 실제로 파일에서 읽어온 데이터의 바이트 크기
         const int payload_size = static_cast<int>(input.gcount());
 
+        if (input.bad() || (input.fail() && !input.eof())) return 1;
         if (payload_size <= 0) break; // 읽어온 데이터가 없다면 루프 탈출
 
         // 읽어온 데이터 버퍼를 프레임으로 빌드하고 총 길이 반환
